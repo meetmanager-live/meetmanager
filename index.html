@@ -646,8 +646,12 @@
 
             // ---------- FIREBASE HELPERS ----------
             function fbSet(path, value) {
-                if (!window._firebaseReady) return;
-                window._firebaseSet(window._firebaseRef(path), value);
+                if (!window._firebaseReady) return Promise.resolve({ ok: false, code: 'offline' });
+                try {
+                    return Promise.resolve(window._firebaseSet(window._firebaseRef(path), value))
+                        .then(() => ({ ok: true }))
+                        .catch(e => { console.error('Firebase set gagal:', path, e); return { ok: false, code: (e && (e.code || e.message)) || 'error' }; });
+                } catch (e) { return Promise.resolve({ ok: false, code: (e && e.message) || 'error' }); }
             }
 
             // Simpan semua state ke Firebase (dipanggil setiap ada perubahan oleh admin)
@@ -660,7 +664,8 @@
                     upcomingEvents:    upcomingEvents.length ? upcomingEvents : [],
                     resultEvents:      resultEvents.length ? resultEvents : [],
                     isLive:            isLive,
-                    comingSoonDate:    comingSoonDate
+                    comingSoonDate:    comingSoonDate,
+                    live:              (consoleLive && consoleLive.active) ? consoleLive : null   // jangan terhapus saat admin menyimpan pengaturan lain
                 };
                 fbSet('meet/state', payload);
                 updateBadge();
@@ -670,10 +675,11 @@
             function attachFirebaseListener() {
                 if (_fbListenerAttached || !window._firebaseReady) return;
                 _fbListenerAttached = true;
-                attachConsoleLiveListener();
                 window._firebaseOnValue(window._firebaseRef('meet/state'), (snapshot) => {
                     const data = snapshot.val();
                     if (!data) return;
+                    consoleLive = data.live || null;        // acara / seri / starting list dari Meet Manager Console (untuk semua pengunjung)
+                    consoleAdminRefresh();
 
                     eventName       = data.eventName       || 'Nama Kejuaraan Anda';
                     globalDriveLink = data.globalDriveLink || '';
@@ -706,16 +712,6 @@
                 });
             }
 
-            function attachConsoleLiveListener() {
-                if (!window._firebaseReady || attachConsoleLiveListener._done) return;
-                attachConsoleLiveListener._done = true;
-                window._firebaseOnValue(window._firebaseRef('meet/live'), (snap) => {
-                    consoleLive = snap.val() || null;
-                    renderCurrentEvent();
-                    consoleAdminRefresh();
-                });
-            }
-
             function loadFromStorage() {
                 // Hanya set background; data diambil dari Firebase & data.csv
                 bgOverlay.style.backgroundImage = `linear-gradient(180deg, rgba(0, 53, 84, 0.55) 0%, rgba(0, 119, 182, 0.25) 50%, rgba(0, 53, 84, 0.6) 100%), url('img/bg.jpg')`;
@@ -733,7 +729,7 @@
             // • IP console diisi di menu Admin > Console (IP). Disimpan HANYA di browser admin (localStorage);
             //   TIDAK dikirim ke Firebase dan TIDAK tampil di halaman umum.
             // • Browser admin tersambung ke console (WebSocket port 81), lalu meneruskan acara / seri / starting list
-            //   ke Firebase 'meet/live' -> seluruh pengunjung ikut berubah real-time saat console berpindah seri / acara.
+            //   ke Firebase 'meet/state/live' -> seluruh pengunjung ikut berubah real-time saat console berpindah seri / acara.
             // • Saat mode console aktif, tampilan TIDAK memakai data.csv. Nonaktifkan -> kembali ke data.csv.
             // ============================================================
             let consoleLive = null;                       // data live dari Firebase (semua pengunjung)
@@ -762,6 +758,13 @@
                     <span style="font-size:1.8rem;">${m[0]}</span>
                     <div><p style="font-weight:800;color:#023e8a;">${m[1]}</p><p style="color:#4a6a7a;font-size:0.82rem;margin-top:2px;">${m[2]}</p></div></div>`;
                 if (_cErr) h += `<p style="color:#e63946;font-size:0.82rem;margin-top:8px;">⚠️ ${escH(_cErr)}</p>`;
+                if (_cState === 'connected' && window._firebaseReady && _cFb.state !== 'idle') {
+                    const t = new Date(_cFb.ts).toTimeString().slice(0, 8);
+                    if (_cFb.state === 'ok') h += `<p style="color:#047857;font-size:0.84rem;margin-top:8px;">✅ Terkirim ke pengunjung (Firebase) · ${t}</p>`;
+                    else if (_cFb.state === 'sending') h += `<p style="color:#4a6a7a;font-size:0.84rem;margin-top:8px;">⏳ Mengirim ke pengunjung…</p>`;
+                    else h += `<div style="color:#b91c1c;font-size:0.82rem;margin-top:8px;background:#fef2f2;border:1px solid #fecaca;border-radius:0.8rem;padding:10px 14px;line-height:1.5;">
+                        ❌ <strong>Gagal mengirim ke pengunjung</strong> (${escH(_cFb.code)}).${/PERMISSION/i.test(_cFb.code) ? ' Aturan (Rules) Firebase menolak penulisan.<br>Buka <em>Firebase Console → Realtime Database → Rules</em>, lalu pastikan jalur <code>meet</code> boleh ditulis, misalnya:<br><code>{ "rules": { "meet": { ".read": true, ".write": true } } }</code>' : ' Periksa internet perangkat ini.'}</div>`;
+                }
                 if (_cState === 'connected' && !window._firebaseReady)
                     h += `<p style="color:#b45309;font-size:0.82rem;margin-top:8px;">⚠️ Internet / Firebase belum tersambung — tampilan di perangkat ini sudah live, tetapi <strong>pengunjung belum menerima data</strong>. Pastikan perangkat ini punya internet.</p>`;
                 const L = consoleLive;
@@ -826,7 +829,15 @@
                 const payload = { active: true, title: title, seri: seri, laneCount: laneCount, swimmers: sw, ts: Date.now() };
                 consoleLive = payload;                       // tampil langsung di perangkat ini (tanpa menunggu Firebase / saat offline)
                 renderCurrentEvent(); consoleAdminRefresh();
-                fbSet('meet/live', payload);                 // lalu diteruskan ke semua pengunjung
+                consoleSend(payload);                        // lalu diteruskan ke semua pengunjung (Firebase)
+            }
+            let _cFb = { state: 'idle', code: '', ts: 0 };
+            function consoleSend(payload) {
+                _cFb = { state: 'sending', code: '', ts: Date.now() };
+                fbSet('meet/state/live', payload).then(r => {
+                    _cFb = r.ok ? { state: 'ok', code: '', ts: Date.now() } : { state: 'fail', code: r.code, ts: Date.now() };
+                    consoleAdminRefresh();
+                });
             }
             window.consoleSaveAndStart = function () {
                 const ip = (document.getElementById('consoleIpInput').value || '').trim().replace(/^wss?:\/\//i, '').replace(/[:\/].*$/, '');
@@ -839,7 +850,7 @@
                 localStorage.setItem(C_LS_ON, '0');
                 consoleClose(false); _cState = 'off'; _cErr = ''; _cSig = '';
                 consoleLive = { active: false, ts: Date.now() }; renderCurrentEvent();
-                fbSet('meet/live', consoleLive);                                             // pengunjung kembali ke data.csv
+                fbSet('meet/state/live', consoleLive);                                       // pengunjung kembali ke data.csv
                 consoleAdminRefresh();
             };
             function consoleAutoStart() { const c = consoleCfg(); if (c.on && c.ip && !_cWs) consoleConnect(); }
