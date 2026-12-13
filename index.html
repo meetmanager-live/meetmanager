@@ -460,6 +460,7 @@
                     <button class="menu-btn" data-section="upcoming"><i class="fas fa-calendar-plus"></i> Event Selanjutnya</button>
                     <button class="menu-btn" data-section="results"><i class="fas fa-trophy"></i> Hasil Lomba</button>
                     <button class="menu-btn" data-section="navigation"><i class="fas fa-arrows-alt-h"></i> Navigasi</button>
+                    <button class="menu-btn" data-section="console"><i class="fas fa-network-wired"></i> Console (IP)</button>
                     <button class="menu-btn" data-section="eventname"><i class="fas fa-tag"></i> Nama Event</button>
                     <button class="menu-btn" data-section="reset"><i class="fas fa-trash-alt"></i> Reset Data</button>
                 </div>
@@ -669,6 +670,7 @@
             function attachFirebaseListener() {
                 if (_fbListenerAttached || !window._firebaseReady) return;
                 _fbListenerAttached = true;
+                attachConsoleLiveListener();
                 window._firebaseOnValue(window._firebaseRef('meet/state'), (snapshot) => {
                     const data = snapshot.val();
                     if (!data) return;
@@ -704,6 +706,16 @@
                 });
             }
 
+            function attachConsoleLiveListener() {
+                if (!window._firebaseReady || attachConsoleLiveListener._done) return;
+                attachConsoleLiveListener._done = true;
+                window._firebaseOnValue(window._firebaseRef('meet/live'), (snap) => {
+                    consoleLive = snap.val() || null;
+                    renderCurrentEvent();
+                    consoleAdminRefresh();
+                });
+            }
+
             function loadFromStorage() {
                 // Hanya set background; data diambil dari Firebase & data.csv
                 bgOverlay.style.backgroundImage = `linear-gradient(180deg, rgba(0, 53, 84, 0.55) 0%, rgba(0, 119, 182, 0.25) 50%, rgba(0, 53, 84, 0.6) 100%), url('img/bg.jpg')`;
@@ -713,6 +725,141 @@
 
             function updateBadge() {
                 if (upcomingBadge) upcomingBadge.textContent = upcomingEvents.length;
+            }
+
+            // ============================================================
+            // MEET MANAGER CONSOLE (ESP32) — acara, seri & starting list LIVE
+            // ------------------------------------------------------------
+            // • IP console diisi di menu Admin > Console (IP). Disimpan HANYA di browser admin (localStorage);
+            //   TIDAK dikirim ke Firebase dan TIDAK tampil di halaman umum.
+            // • Browser admin tersambung ke console (WebSocket port 81), lalu meneruskan acara / seri / starting list
+            //   ke Firebase 'meet/live' -> seluruh pengunjung ikut berubah real-time saat console berpindah seri / acara.
+            // • Saat mode console aktif, tampilan TIDAK memakai data.csv. Nonaktifkan -> kembali ke data.csv.
+            // ============================================================
+            let consoleLive = null;                       // data live dari Firebase (semua pengunjung)
+            let _cWs = null, _cRetry = null, _cSig = '', _cWant = false, _cState = 'off', _cErr = '', _cInfo = null;
+            const C_LS_IP = 'mm_console_ip', C_LS_PORT = 'mm_console_port', C_LS_ON = 'mm_console_on';
+
+            function escH(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+            function consoleIsLive() { return !!(consoleLive && consoleLive.active && (consoleLive.title || (consoleLive.swimmers || []).length)); }
+            function consoleCfg() {
+                return { ip: (localStorage.getItem(C_LS_IP) || '').trim(), port: (localStorage.getItem(C_LS_PORT) || '81').trim() || '81', on: localStorage.getItem(C_LS_ON) === '1' };
+            }
+            function consoleAdminRefresh() {
+                if (!isAdmin) return;
+                const box = document.getElementById('consoleStatusBox');
+                if (box) box.innerHTML = consoleStatusHtml();
+            }
+            function consoleStatusHtml() {
+                const map = {
+                    off:        ['⚪', 'Tidak aktif', 'Tampilan memakai data.csv.'],
+                    connecting: ['🟡', 'Menyambung…', 'Menghubungi console.'],
+                    connected:  ['🟢', 'Terhubung ke console', 'Acara, seri & starting list mengikuti console secara live.'],
+                    retry:      ['🟠', 'Terputus — mencoba lagi', 'Data terakhir tetap tampil sampai tersambung kembali.']
+                };
+                const m = map[_cState] || map.off;
+                let h = `<div style="display:flex;align-items:center;gap:14px;background:rgba(0,119,182,0.06);border-radius:1rem;padding:12px 16px;border:2px solid rgba(0,119,182,0.12);">
+                    <span style="font-size:1.8rem;">${m[0]}</span>
+                    <div><p style="font-weight:800;color:#023e8a;">${m[1]}</p><p style="color:#4a6a7a;font-size:0.82rem;margin-top:2px;">${m[2]}</p></div></div>`;
+                if (_cErr) h += `<p style="color:#e63946;font-size:0.82rem;margin-top:8px;">⚠️ ${escH(_cErr)}</p>`;
+                if (_cState === 'connected' && !window._firebaseReady)
+                    h += `<p style="color:#b45309;font-size:0.82rem;margin-top:8px;">⚠️ Internet / Firebase belum tersambung — tampilan di perangkat ini sudah live, tetapi <strong>pengunjung belum menerima data</strong>. Pastikan perangkat ini punya internet.</p>`;
+                const L = consoleLive;
+                if (L && L.active) {
+                    const t = L.ts ? new Date(L.ts).toTimeString().slice(0, 8) : '-';
+                    h += `<div style="margin-top:10px;font-size:0.88rem;color:#1a3a4a;background:#fff;border:1px solid rgba(0,119,182,0.15);border-radius:0.8rem;padding:10px 14px;">
+                        <p><strong>Acara:</strong> ${escH(L.title || '-')}</p>
+                        <p><strong>Seri:</strong> ${escH(L.seri || '-')}</p>
+                        <p><strong>Perenang:</strong> ${(L.swimmers || []).length} &nbsp;·&nbsp; <strong>Diperbarui:</strong> ${t}</p></div>`;
+                }
+                return h;
+            }
+            function consoleClose(keepWant) {
+                if (!keepWant) _cWant = false;
+                clearTimeout(_cRetry);
+                if (_cWs) { const w = _cWs; _cWs = null; try { w.onclose = null; w.onerror = null; w.close(); } catch (e) {} }
+            }
+            function consoleConnect() {
+                const c = consoleCfg();
+                if (!c.ip) { _cState = 'off'; _cErr = 'IP console belum diisi.'; consoleAdminRefresh(); return; }
+                consoleClose(true);
+                _cWant = true; _cState = 'connecting'; _cErr = '';
+                consoleAdminRefresh();
+                let ws;
+                try { ws = new WebSocket('ws://' + c.ip + ':' + c.port); }
+                catch (e) { _cErr = 'Alamat console tidak valid.'; _cState = 'retry'; consoleAdminRefresh(); _cRetry = setTimeout(consoleConnect, 4000); return; }
+                _cWs = ws;
+                ws.onopen = () => { _cState = 'connected'; _cErr = ''; _cSig = ''; consoleAdminRefresh(); };
+                ws.onmessage = ev => consoleHandle(ev.data);
+                ws.onerror = () => {
+                    _cErr = (location.protocol === 'https:')
+                        ? 'Halaman ini dibuka lewat https — browser memblokir koneksi ke IP lokal. Buka halaman admin dari file lokal / alamat http:// di jaringan yang sama dengan console.'
+                        : 'Tidak bisa tersambung ke ws://' + c.ip + ':' + c.port + ' — cek: (1) perangkat ini satu WiFi dengan console, (2) IP sesuai yang tampil di console, (3) jika browser menanyakan izin "perangkat di jaringan lokal", pilih Izinkan, (4) console membatasi jumlah koneksi — tutup halaman proyektor / panel lain yang tidak dipakai.';
+                };
+                ws.onclose = () => {
+                    if (_cWs !== ws) return;
+                    _cWs = null; _cState = _cWant ? 'retry' : 'off'; consoleAdminRefresh();
+                    if (_cWant) { clearTimeout(_cRetry); _cRetry = setTimeout(consoleConnect, 3000); }
+                };
+            }
+            // Terima data console -> bila acara / seri / starting list berubah, teruskan ke Firebase (semua pengunjung)
+            function consoleHandle(raw) {
+                let d; try { d = JSON.parse(raw); } catch (e) { return; }
+                if (!d || !Array.isArray(d.players) || d.raceTitle === undefined) return;   // frame tanpa judul (console sibuk) dilewati
+                if (d.ceremony && d.ceremony.active) return;                                // layar Medal Ceremony: jangan timpa starting list
+                const title = String(d.raceTitle || '').trim(), seri = String(d.subTitle || '').trim();
+                const sw = []; let maxLane = 0;
+                d.players.forEach((p, i) => {
+                    if (!p || p.hidden) return;
+                    const lane = parseInt(p.laneNumber) || (i + 1);
+                    maxLane = Math.max(maxLane, lane);
+                    const nm = String(p.name || '').trim();
+                    if (!nm || nm === '--:--') return;
+                    const tm = String(p.team || '').trim();
+                    sw.push({ lane: lane, name: nm, club: tm === '--:--' ? '' : tm });
+                });
+                const laneCount = Math.min(18, Math.max(parseInt(d.laneCount) || 0, maxLane));
+                if (!title && !sw.length) return;
+                const sig = JSON.stringify([title, seri, laneCount, sw]);
+                if (sig === _cSig) return;                                                   // tidak ada perubahan (timer berjalan, dsb.)
+                _cSig = sig;
+                const payload = { active: true, title: title, seri: seri, laneCount: laneCount, swimmers: sw, ts: Date.now() };
+                consoleLive = payload;                       // tampil langsung di perangkat ini (tanpa menunggu Firebase / saat offline)
+                renderCurrentEvent(); consoleAdminRefresh();
+                fbSet('meet/live', payload);                 // lalu diteruskan ke semua pengunjung
+            }
+            window.consoleSaveAndStart = function () {
+                const ip = (document.getElementById('consoleIpInput').value || '').trim().replace(/^wss?:\/\//i, '').replace(/[:\/].*$/, '');
+                const port = (document.getElementById('consolePortInput').value || '81').trim() || '81';
+                if (!/^[A-Za-z0-9.\-]+$/.test(ip)) { alert('Isi IP console dengan benar, contoh: 192.168.4.1'); return; }
+                localStorage.setItem(C_LS_IP, ip); localStorage.setItem(C_LS_PORT, port); localStorage.setItem(C_LS_ON, '1');
+                consoleConnect();
+            };
+            window.consoleStop = function () {
+                localStorage.setItem(C_LS_ON, '0');
+                consoleClose(false); _cState = 'off'; _cErr = ''; _cSig = '';
+                consoleLive = { active: false, ts: Date.now() }; renderCurrentEvent();
+                fbSet('meet/live', consoleLive);                                             // pengunjung kembali ke data.csv
+                consoleAdminRefresh();
+            };
+            function consoleAutoStart() { const c = consoleCfg(); if (c.on && c.ip && !_cWs) consoleConnect(); }
+
+            // Starting list dari console (tanpa data.csv)
+            function renderConsoleSwimmers() {
+                const L = consoleLive, list = (L.swimmers || []).slice().sort((a, b) => a.lane - b.lane);
+                if (!list.length) { swimmersContainer.innerHTML = '<div class="no-swimmers">Belum ada perenang untuk seri ini</div>'; return; }
+                const maxLane = Math.min(18, Math.max(parseInt(L.laneCount) || 0, ...list.map(s => s.lane)));
+                let html = '<table class="scoreboard-table"><thead><tr><th>LANE</th><th>NAME</th><th>TEAM</th></tr></thead><tbody>';
+                for (let i = 1; i <= maxLane; i++) {
+                    const sw = list.find(s => s.lane === i);
+                    html += sw
+                        ? `<tr><td class="lane-cell">${i}</td><td class="name-cell">${escH(sw.name)}</td><td class="club-cell">${escH(sw.club) || '-'}</td></tr>`
+                        : `<tr class="empty-row"><td class="lane-cell">${i}</td><td>-</td><td>-</td></tr>`;
+                }
+                html += '</tbody></table>';
+                const t = L.ts ? new Date(L.ts).toTimeString().slice(0, 8) : '';
+                html += `<div style="text-align:right;font-size:0.72rem;color:#6b8794;margin-top:6px;"><i class="fas fa-satellite-dish"></i> Live dari Meet Manager Console${t ? ' · ' + t : ''}</div>`;
+                swimmersContainer.innerHTML = html;
             }
 
             // ---------- RENDER SWIMMERS ----------
@@ -803,6 +950,20 @@
                 // Tampilkan kembali label
                 const acaraLabelEl = document.getElementById('acaraLabel');
                 if (acaraLabelEl) acaraLabelEl.style.display = '';
+
+                // ── MODE CONSOLE: acara, seri & starting list mengikuti Meet Manager Console (bukan data.csv) ──
+                if (consoleIsLive()) {
+                    eventDisplay.innerText = consoleLive.title || 'Acara';
+                    seriDisplay.innerText = consoleLive.seri || '';
+                    seriCounter.innerText = '';
+                    eventDesc.innerHTML = '';
+                    eventTimeDisplay.innerText = 'Sedang Berlangsung';
+                    const nh = document.getElementById('nextEventHint'); if (nh) nh.style.display = 'none';
+                    const qn = document.getElementById('quickNavBar'); if (qn) qn.classList.add('hidden');   // navigasi manual tidak dipakai saat console aktif
+                    renderConsoleSwimmers();
+                    return;
+                }
+                { const qn = document.getElementById('quickNavBar'); if (qn && isAdmin) qn.classList.remove('hidden'); }
 
                 if (!events.length) {
                     eventDisplay.innerText = 'Tidak ada acara';
@@ -1229,6 +1390,29 @@
                         `;
                         setTimeout(updateAdminNavControls, 20);
                         break;
+                    case 'console': {
+                        const cc = consoleCfg();
+                        html = `
+                            <h4><i class="fas fa-network-wired" style="color:#0077b6;"></i> Meet Manager Console (Live)</h4>
+                            <p style="color:#4a6a7a; font-size:0.9rem; margin-bottom:12px;">Hubungkan ke <strong>IP yang sama dengan Meet Manager Console</strong>. Setelah tersambung, <strong>acara, seri, dan starting list</strong> di halaman ini otomatis mengikuti console secara live (tidak memakai data.csv) — setiap console pindah seri / acara, semua pengunjung ikut berubah.</p>
+                            <div style="background:rgba(0,119,182,0.06);border-radius:1rem;padding:10px 14px;margin-bottom:12px;font-size:0.82rem;color:#1a3a4a;border-left:4px solid #0077b6;">
+                                🔒 IP hanya disimpan di browser admin ini — <strong>tidak tampil di halaman umum</strong> dan tidak dikirim ke pengunjung.
+                            </div>
+                            <label style="font-weight:700;color:#023e8a;font-size:0.85rem;">IP Console</label>
+                            <div style="display:flex;gap:8px;margin:4px 0 10px;">
+                                <input id="consoleIpInput" value="${escH(cc.ip)}" placeholder="Contoh: 192.168.4.1" style="margin:0;flex:1;" autocomplete="off">
+                                <input id="consolePortInput" value="${escH(cc.port)}" placeholder="Port" style="margin:0;width:80px;" title="Port WebSocket console (bawaan 81)">
+                            </div>
+                            <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
+                                <button onclick="consoleSaveAndStart()" style="flex:1;min-width:180px;"><i class="fas fa-plug"></i> Hubungkan &amp; Aktifkan</button>
+                                <button onclick="consoleStop()" class="secondary" style="flex:1;min-width:180px;"><i class="fas fa-power-off"></i> Putuskan (kembali ke data.csv)</button>
+                            </div>
+                            <div id="consoleStatusBox">${consoleStatusHtml()}</div>
+                            <p style="color:#6b8794;font-size:0.78rem;margin-top:12px;line-height:1.5;">
+                                Catatan: perangkat admin harus satu jaringan WiFi dengan console, dan halaman admin dibuka lewat <code>file lokal</code> atau <code>http://</code> (bukan https, karena browser memblokir koneksi ke IP lokal). Tab admin ini yang meneruskan data ke pengunjung — biarkan tetap terbuka selama acara.</p>
+                        `;
+                        break;
+                    }
                     case 'eventname':
                         html = `
                             <h4><i class="fas fa-tag" style="color:#0077b6;"></i> Nama Event</h4>
@@ -1400,6 +1584,8 @@
                     renderAdminSection('dashboard');
                     updateAdminNavControls();
                     updateQuickNavBar();
+                    consoleAutoStart();
+                    renderCurrentEvent();
                     error.innerText = '';
                     input.value = '';
                     // Hamburger aktif
