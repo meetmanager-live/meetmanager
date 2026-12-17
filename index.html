@@ -411,7 +411,7 @@
             </div>
 
             <div id="liveContent">
-            <div class="card-view">
+            <div class="card-view" id="liveCard">
                 <div id="eventDisplay" class="event-title">Belum ada acara</div>
                 <div class="viewer-status">
                     <span id="seriDisplay" class="seri-badge"></span>
@@ -928,7 +928,13 @@
                 if (!isLive) {
                     // ── COMING SOON MODE ──
                     if (comingSoonOverlay) comingSoonOverlay.style.display = 'block';
-                    if (liveContent) liveContent.style.display = 'none';
+                    // liveContent tetap tampil supaya tombol "INFORMASI HASIL LOMBA" tidak ikut hilang;
+                    // hanya kartu acara & starting list yang disembunyikan saat OFF
+                    if (liveContent) liveContent.style.display = 'block';
+                    const liveCardOff = document.getElementById('liveCard');
+                    const swimSecOff  = document.getElementById('swimmersSection');
+                    if (liveCardOff) liveCardOff.style.display = 'none';
+                    if (swimSecOff)  swimSecOff.style.display  = 'none';
                     // Sembunyikan label "ACARA BERLANGSUNG", tapi nama event tetap tampil
                     const acaraLabel = document.getElementById('acaraLabel');
                     if (acaraLabel) acaraLabel.style.display = 'none';
@@ -958,6 +964,10 @@
                 // ── LIVE MODE ──
                 if (comingSoonOverlay) comingSoonOverlay.style.display = 'none';
                 if (liveContent) liveContent.style.display = 'block';
+                const liveCardOn = document.getElementById('liveCard');
+                const swimSecOn  = document.getElementById('swimmersSection');
+                if (liveCardOn) liveCardOn.style.display = '';
+                if (swimSecOn)  swimSecOn.style.display  = '';
                 // Tampilkan kembali label
                 const acaraLabelEl = document.getElementById('acaraLabel');
                 if (acaraLabelEl) acaraLabelEl.style.display = '';
